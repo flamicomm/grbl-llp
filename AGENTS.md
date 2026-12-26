@@ -17,6 +17,7 @@ pio run -e uno                                        # compilar UNO
 pio run -e nano                                       # compilar Nano (old bootloader)
 pio run -e uno -t upload --upload-port /dev/ttyUSB0    # subir (ESP en modo transparente)
 pio test -e native_test --without-uploading           # 9 casos en host (Unity, sin hardware)
+python3 scripts/check_vendor.py                       # pins sha256 de los archivos vendorizados (doc/vendor.md)
 ```
 
 El ambiente nativo compila `src/llp_transport.c` en el host y cubre lo que
@@ -122,6 +123,7 @@ Formato de trama, comando `#`, keep-alive y diferencias con Grbl estándar: `REA
 | `doc/known-issues.md` | cuelgue por EEPROM, rediagnóstico del "bug Z", ALARM:98, keep-alive |
 | `doc/changelog-workflow.md` | hooks, flujo tras merge de PR |
 | `src/AGENTS.md` | firmware: orden de init, mapa de ISRs, flags de `config.h` |
+| `doc/vendor.md` | archivos vendorizados (header LLP y referencia Python), pins sha256 y cómo re-vendorizar |
 
 No escribas en `AGENTS.md`/`README.md` datos volátiles (líneas, porcentajes, versiones):
 da el comando que los obtiene.

@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-# LLP wire format 4.0.0 — vendored copy of llp-protocol/scripts/llp_v4.py
-# Used by scripts/stream_gcode.py (encode + Parser). Keep in sync with the library.
-# The authoritative reference lives in the llp-protocol repo.
 """LLP wire format 4.0.0 — Python reference implementation.
 
 Small and literal on purpose: this file is the executable form of
@@ -20,7 +17,19 @@ Wire format 4.0.0:
   - Stuffing: every 0xAA after the magic is sent as 0xAA 0x00
 
 Time is caller-supplied and reduced modulo 65536 (the C parser stores a
-16-bit timestamp). Timeouts are wrap-safe and must be <= 32767 ms.
+16-bit timestamp). Timeouts are wrap-safe: ``Parser`` clamps the value exactly
+like ``llp4_parser_init()`` in ``include/llp_v4.h`` — ``0`` selects
+``DEFAULT_TIMEOUT_MS`` and anything above ``TIMEOUT_MAX_MS`` is clamped to it,
+because a longer gap cannot be represented by the 16-bit comparison.
+
+The low-resource (lite) profile (``Parser(profile="lite")``, mirror of the
+C macro ``LLP4_PROFILE_LITE``) compiles the inter-byte timeout out:
+``timeout_ms`` is ignored, ``LLP_ERR_TIMEOUT`` is never reported and a
+truncated frame is discarded at the next magic/resync. The wire format is
+identical.
+
+Run ``python3 scripts/llp_v4.py --self-test`` to check the guards against the C
+contract.
 """
 
 from __future__ import annotations
@@ -31,6 +40,7 @@ MAGIC2 = 0x55
 CRC_INIT = 0xFFFF
 MAX_PAYLOAD = 255
 DEFAULT_TIMEOUT_MS = 2000
+TIMEOUT_MAX_MS = 32767  # LLP4_TIMEOUT_MAX_MS in include/llp_v4.h
 
 # Parser states
 WAIT_MAGIC1, WAIT_MAGIC2, READ_LEN, READ_CHANNEL, READ_PAYLOAD, READ_CRC_L, READ_CRC_H = range(7)
@@ -40,6 +50,10 @@ ERR_CRC = "LLP_ERR_CRC"
 ERR_LEN = "LLP_ERR_LEN"
 ERR_TIMEOUT = "LLP_ERR_TIMEOUT"
 ERR_SYNC = "LLP_ERR_SYNC"
+
+# Parser profiles (mirror of LLP4_PROFILE_LITE in include/llp_v4.h)
+PROFILE_FULL = "full"
+PROFILE_LITE = "lite"
 
 
 # --------------------------------------------------------------------------
@@ -97,14 +111,35 @@ def frame_size(payload_len: int) -> int:
 # --------------------------------------------------------------------------
 # Decoder
 # --------------------------------------------------------------------------
+def clamp_timeout(timeout_ms: int) -> int:
+    """Clamp an inter-byte timeout the way ``llp4_parser_init()`` does.
+
+    ``0`` (or a negative value, which the C ``uint16_t`` parameter cannot
+    express) selects :data:`DEFAULT_TIMEOUT_MS`, because a zero timeout would
+    fire on every inter-byte gap. Values above :data:`TIMEOUT_MAX_MS` are
+    clamped: the wrap-safe 16-bit comparison cannot reach them, so a longer
+    timeout would never elapse.
+    """
+    if timeout_ms <= 0:
+        return DEFAULT_TIMEOUT_MS
+    if timeout_ms > TIMEOUT_MAX_MS:
+        return TIMEOUT_MAX_MS
+    return timeout_ms
+
+
 class Parser:
     """Byte-at-a-time parser. Events are returned in detection order."""
 
-    def __init__(self, capacity: int = MAX_PAYLOAD, timeout_ms: int = DEFAULT_TIMEOUT_MS):
+    def __init__(self, capacity: int = MAX_PAYLOAD, timeout_ms: int = DEFAULT_TIMEOUT_MS,
+                 profile: str = PROFILE_FULL):
         if not 0 <= capacity <= MAX_PAYLOAD:
             raise ValueError("capacity out of range 0..255")
+        if profile not in (PROFILE_FULL, PROFILE_LITE):
+            raise ValueError(f"unknown profile: {profile!r}")
         self.capacity = capacity
-        self.timeout_ms = timeout_ms
+        self.profile = profile
+        # Lite profile: the inter-byte timeout is compiled out (no timeout_ms).
+        self.timeout_ms = None if profile == PROFILE_LITE else clamp_timeout(timeout_ms)
         self.reset()
 
     def reset(self) -> None:
@@ -141,25 +176,26 @@ class Parser:
     def feed(self, byte: int, now_ms: int) -> list[tuple]:
         """Feed one byte. Returns a list of events:
 
-        ("frame", channel, payload) | ("error", CODE) | ("timeout",)
+        ("frame", channel, payload) | ("error", CODE)
         """
         events: list[tuple] = []
         byte &= 0xFF
 
-        if self.state != WAIT_MAGIC1:
-            if (now_ms - self.last_byte_time) & 0xFFFF > self.timeout_ms:
-                self.timeouts += 1
-                self.frames_error += 1
-                events.append(("error", ERR_TIMEOUT))
-                self.state = WAIT_MAGIC1
-                self.escape_pending = 0
-                self.payload = bytearray()
-                self.last_byte_time = now_ms & 0xFFFF
-                if byte == MAGIC1:
-                    self.state = WAIT_MAGIC2
-                return events
+        if self.profile == PROFILE_FULL:
+            if self.state != WAIT_MAGIC1:
+                if (now_ms - self.last_byte_time) & 0xFFFF > self.timeout_ms:
+                    self.timeouts += 1
+                    self.frames_error += 1
+                    events.append(("error", ERR_TIMEOUT))
+                    self.state = WAIT_MAGIC1
+                    self.escape_pending = 0
+                    self.payload = bytearray()
+                    self.last_byte_time = now_ms & 0xFFFF
+                    if byte == MAGIC1:
+                        self.state = WAIT_MAGIC2
+                    return events
 
-        self.last_byte_time = now_ms & 0xFFFF
+            self.last_byte_time = now_ms & 0xFFFF
 
         if self.state not in (WAIT_MAGIC1, WAIT_MAGIC2):
             if self.escape_pending:
@@ -225,8 +261,69 @@ class Parser:
 # --------------------------------------------------------------------------
 # Tiny CLI for manual checks: echo "aa55..." | python3 llp_v4.py
 # --------------------------------------------------------------------------
+def _self_test() -> int:
+    """Pin the API guards so this reference cannot drift from the C header."""
+    results: list[tuple[str, bool]] = []
+
+    def check(name: str, ok: bool) -> None:
+        results.append((name, ok))
+        print(f"{'ok  ' if ok else 'FAIL'} {name}")
+
+    # init guards (mirror of test_v4_parser_init_clamps_timeout in the C suite)
+    check("timeout_ms = 0 selects DEFAULT_TIMEOUT_MS",
+          Parser(timeout_ms=0).timeout_ms == DEFAULT_TIMEOUT_MS)
+    check("timeout_ms = 60000 is clamped to TIMEOUT_MAX_MS",
+          Parser(timeout_ms=60000).timeout_ms == TIMEOUT_MAX_MS)
+    check("timeout_ms = 1 is kept", Parser(timeout_ms=1).timeout_ms == 1)
+    check("timeout_ms = 32767 is kept", Parser(timeout_ms=32767).timeout_ms == 32767)
+    check("timeout_ms = 32768 is clamped",
+          Parser(timeout_ms=32768).timeout_ms == TIMEOUT_MAX_MS)
+
+    # Behavioural: the clamped default must let a slow frame through. Before
+    # the clamp, timeout_ms = 0 killed the frame on the second byte.
+    frame = encode(0, b"ok\n")
+    parser = Parser(timeout_ms=0)
+    events: list[tuple] = []
+    for index, byte in enumerate(frame):
+        events.extend(parser.feed(byte, index))  # 1 ms per byte
+    check("a 1 ms/byte frame survives the clamped timeout",
+          events == [("frame", 0, b"ok\n")])
+
+    # Low-resource (lite) profile (mirror of LLP4_PROFILE_LITE in llp_v4.h):
+    # the inter-byte timeout is compiled out, so huge gaps never time out.
+    check("lite profile has no timeout", Parser(profile=PROFILE_LITE).timeout_ms is None)
+    lite = Parser(profile=PROFILE_LITE)
+    lite_events: list[tuple] = []
+    for index, byte in enumerate(frame):
+        lite_events.extend(lite.feed(byte, index * 5000))
+    check("lite profile ignores huge inter-byte gaps",
+          lite_events == [("frame", 0, b"ok\n")])
+    full = Parser(timeout_ms=100)
+    full_events: list[tuple] = []
+    for index, byte in enumerate(frame):
+        full_events.extend(full.feed(byte, index * 5000))
+    check("full profile still times out on huge gaps",
+          any(event == ("error", ERR_TIMEOUT) for event in full_events))
+    try:
+        Parser(profile="bogus")
+        bad_profile_rejected = False
+    except ValueError:
+        bad_profile_rejected = True
+    check("unknown profile is rejected", bad_profile_rejected)
+
+    failed = [name for name, ok in results if not ok]
+    if failed:
+        print(f"self-test FAILED: {len(failed)} of {len(results)} checks")
+        return 1
+    print(f"self-test OK: {len(results)} checks")
+    return 0
+
+
 def _main() -> int:
     import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+        return _self_test()
 
     if len(sys.argv) > 1 and sys.argv[1] == "encode":
         channel = int(sys.argv[2]) if len(sys.argv) > 2 else 0

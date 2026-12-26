@@ -32,7 +32,11 @@ LLP (Lightweight Link Protocol) v4.0.0 es un protocolo binario de transporte que
 
 `CRC16-CCITT` cubre `MAGIC + LEN + CHANNEL + PAYLOAD` y va little-endian.
 La especificación completa vive en el repo `llp-protocol`
-(`docs/SPEC-v4.md`); el header vendorizado es `src/llp_v4.h`.
+(`docs/SPEC-v4.md`); el header vendorizado es `src/llp_v4.h` (librería LLP
+v4.1.0, wire 4.0.0). Grbl-llp usa el perfil **full**: depende del timeout
+inter-byte (`LLP_RX_TIMEOUT_MS`, `LLP4_ERR_TIMEOUT`) y no necesita el ahorro
+de flash del perfil `lite` (`LLP4_PROFILE_LITE=1`; ver
+`llp-protocol/docs/plans/LITE-PROFILE.md`).
 
 ### Keep-alive
 
@@ -216,7 +220,9 @@ El keep-alive reporta la salud del enlace en una cuarta línea:
 `dup` > 0 significa que hubo retransmisiones (ACK perdido) y que el dedup las
 absorbió; `busy` cuenta comandos diferidos por falta de espacio en el ring.
 
-En Python, `scripts/llp_rel.py` es la copia vendorizada de la referencia y
+En Python, `scripts/llp.py` y `scripts/llp_rel.py` son copias vendorizadas de
+`llp-spec/reference/llp_v4.py` y `llp_v4_rel.py` (que a su vez pinnean
+`llp-protocol/scripts/llp_v4.py` y `llp_v4_rel.py`; pins en `doc/vendor.md`) y
 `scripts/llp_link.py` el enlace de alto nivel que usan `stream_gcode.py` y
 `test_r1.py`. El enlace solo declara "sin R1" cuando los primeros
 `FALLBACK_CONFIRM_COMMANDS` comandos no se ACKean **y** nunca hubo un ACK en la
@@ -265,7 +271,7 @@ Lo específico de esta máquina:
 | Script | Descripción |
 |---|---|
 | `scripts/stream_gcode.py` | Streaming G-code real vía LLP (usa R1: reintenta en vez de abortar) |
-| `scripts/llp.py` | Librería LLP v4 (encode/decode/parser) |
+| `scripts/llp.py` | Librería LLP v4 (encode/decode/parser) — copia vendorizada de la referencia |
 | `scripts/llp_rel.py` | Perfil R1 (`Sender`/`Receiver`) — copia vendorizada de la referencia |
 | `scripts/llp_link.py` | Enlace serie con R1: ACK, hello y auto-detección de firmware sin R1 (`--self-test` sin hardware) |
 | `scripts/test_r1.py` | Banco del perfil R1 (ACK, dedup, retransmisión) por puerto serie |
